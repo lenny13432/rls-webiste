@@ -388,7 +388,33 @@ async function updateTeam({ request, env, params }) {
     await db.batch([db.prepare('UPDATE admins SET role = ? WHERE id = ?').bind(b.role === 'owner' ? 'owner' : 'admin', id), act(db, me, 'team', 'admin', id, `hat ${q(t.name)} zum ${b.role === 'owner' ? 'Owner' : 'Admin'} gemacht`)]);
     return json({ ok: true });
   }
+  if (b.action === 'delete') return deleteTeam({ request, env, params });
   throw new HttpError('Unbekannte Aktion.');
+}
+
+// Team-Konto endgültig löschen (nur Owner). Beiträge der Person (News, Aufgaben, Verlauf …) bleiben erhalten,
+// persönliche Daten (Anmeldungen, Profil, Teamakte, Abwesenheiten, Zusagen, Stimmen) werden mit entfernt.
+async function deleteTeam({ request, env, params }) {
+  const me = await requireAdmin(request, env, true);
+  const id = Number(params.id), db = env.DB;
+  if (id === me.id) throw new HttpError('Dein eigenes Konto kannst du nicht löschen.');
+  const t = await db.prepare('SELECT id, name, role FROM admins WHERE id = ?').bind(id).first();
+  if (!t) throw new HttpError('Dieses Konto gibt es nicht.', 404);
+  await db.batch([
+    db.prepare('DELETE FROM sessions WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM presence WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM team_profiles WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM team_records WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM absences WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM event_rsvp WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM poll_votes WHERE admin_id = ?').bind(id),
+    db.prepare('UPDATE dev_tasks SET assignee_id = NULL WHERE assignee_id = ?').bind(id),
+    db.prepare('UPDATE dev_milestones SET owner_id = NULL WHERE owner_id = ?').bind(id),
+    db.prepare('UPDATE plan_items SET owner_id = NULL WHERE owner_id = ?').bind(id),
+    db.prepare('DELETE FROM admins WHERE id = ?').bind(id),
+    act(db, me, 'team', 'admin', null, `hat das Team-Konto ${q(t.name)} gelöscht (${t.role === 'owner' ? 'Owner' : 'Admin'})`)
+  ]);
+  return json({ ok: true });
 }
 
 async function changePassword({ request, env }) {
@@ -2250,6 +2276,7 @@ const ROUTES = [
   ['GET', 'admin/team', getTeam],
   ['POST', 'admin/team', createTeam],
   ['POST', 'admin/team/:id', updateTeam],
+  ['DELETE', 'admin/team/:id', deleteTeam],
   ['POST', 'admin/password', changePassword],
   ['PUT', 'admin/settings', saveSettings],
   ['GET', 'news', getPublicNews],

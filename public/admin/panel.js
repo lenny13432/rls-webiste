@@ -571,7 +571,7 @@ async function showTeam(newPass) {
   app.querySelectorAll('[data-tdel]').forEach((b) => (b.onclick = async () => {
     if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'Wirklich löschen?'; setTimeout(() => { if (b.isConnected) { b.dataset.armed = ''; b.textContent = 'Löschen'; } }, 4000); return; }
     if (!confirm(`Team-Konto „${b.dataset.name}“ endgültig löschen?\n\nDas Konto, sein Profil und seine Teamakte werden entfernt. Das lässt sich nicht rückgängig machen.`)) { b.dataset.armed = ''; b.textContent = 'Löschen'; return; }
-    try { await api('admin/team/' + b.dataset.tdel, { method: 'DELETE' }); toast(`${b.dataset.name} wurde gelöscht.`); showTeam(); }
+    try { await api('admin/team/' + b.dataset.tdel, { method: 'POST', body: { action: 'delete' } }); toast(`${b.dataset.name} wurde gelöscht.`); showTeam(); }
     catch (err) { $('tMsg').innerHTML = alertBox('bad', err.message); }
   }));
   $('teamForm').onsubmit = async (e) => {

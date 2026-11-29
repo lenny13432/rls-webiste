@@ -388,7 +388,33 @@ async function updateTeam({ request, env, params }) {
     await db.batch([db.prepare('UPDATE admins SET role = ? WHERE id = ?').bind(b.role === 'owner' ? 'owner' : 'admin', id), act(db, me, 'team', 'admin', id, `hat ${q(t.name)} zum ${b.role === 'owner' ? 'Owner' : 'Admin'} gemacht`)]);
     return json({ ok: true });
   }
+  if (b.action === 'delete') return deleteTeam({ request, env, params });
   throw new HttpError('Unbekannte Aktion.');
+}
+
+// Team-Konto endgültig löschen (nur Owner). Beiträge der Person (News, Aufgaben, Verlauf …) bleiben erhalten,
+// persönliche Daten (Anmeldungen, Profil, Teamakte, Abwesenheiten, Zusagen, Stimmen) werden mit entfernt.
+async function deleteTeam({ request, env, params }) {
+  const me = await requireAdmin(request, env, true);
+  const id = Number(params.id), db = env.DB;
+  if (id === me.id) throw new HttpError('Dein eigenes Konto kannst du nicht löschen.');
+  const t = await db.prepare('SELECT id, name, role FROM admins WHERE id = ?').bind(id).first();
+  if (!t) throw new HttpError('Dieses Konto gibt es nicht.', 404);
+  await db.batch([
+    db.prepare('DELETE FROM sessions WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM presence WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM team_profiles WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM team_records WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM absences WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM event_rsvp WHERE admin_id = ?').bind(id),
+    db.prepare('DELETE FROM poll_votes WHERE admin_id = ?').bind(id),
+    db.prepare('UPDATE dev_tasks SET assignee_id = NULL WHERE assignee_id = ?').bind(id),
+    db.prepare('UPDATE dev_milestones SET owner_id = NULL WHERE owner_id = ?').bind(id),
+    db.prepare('UPDATE plan_items SET owner_id = NULL WHERE owner_id = ?').bind(id),
+    db.prepare('DELETE FROM admins WHERE id = ?').bind(id),
+    act(db, me, 'team', 'admin', null, `hat das Team-Konto ${q(t.name)} gelöscht (${t.role === 'owner' ? 'Owner' : 'Admin'})`)
+  ]);
+  return json({ ok: true });
 }
 
 async function changePassword({ request, env }) {
@@ -487,7 +513,7 @@ async function getPulse({ request, env, url }) {
     since ? all(db.prepare('SELECT v.id, v.admin_id, v.kind, v.ref_type, v.ref_id, v.text, v.created_at, a.name AS admin_name FROM activity v LEFT JOIN admins a ON a.id = v.admin_id WHERE v.id > ? ORDER BY v.id DESC LIMIT 15').bind(since)) : [],
     all(db.prepare('SELECT a.id, a.name, p.view, p.last_seen FROM presence p JOIN admins a ON a.id = p.admin_id WHERE p.last_seen > ? AND a.active = 1 ORDER BY a.name').bind(isoAgo(75e3)))
   ]);
-  const badges = await db.prepare("SELECT (SELECT COUNT(*) FROM applications WHERE status IN ('offen','pruefung')) AS apps, (SELECT COUNT(*) FROM dev_tasks WHERE category = 'Bug' AND status <> 'fertig') AS bugs").first();
+  const badges = await db.prepare("SELECT (SELECT COUNT(*) FROM applications WHERE status IN ('offen','pruefung')) AS apps, (SELECT COUNT(*) FROM dev_tasks WHERE category = 'Bug' AND status <> 'fertig') AS bugs, (SELECT COUNT(*) FROM team_records WHERE kind = 'verwarnung' AND admin_id = ? AND ack_at IS NULL AND lifted_at IS NULL AND created_at > '2026-11-10') AS tw").bind(me.id).first();
   return json({ rev: rev.r, events, online, badges });
 }
 
@@ -496,15 +522,16 @@ async function getSearch({ request, env, url }) {
   const db = env.DB, term = str(url.searchParams.get('q'), 60).toLowerCase();
   if (term.length < 2) return json({ results: [] });
   const like = `%${term}%`;
-  const [apps, players, tasks, docs, res] = await Promise.all([
+  const [apps, players, tasks, docs, res, plan] = await Promise.all([
     all(db.prepare('SELECT id, discord_name AS title, position AS sub FROM applications WHERE LOWER(discord_name) LIKE ? OR LOWER(code) LIKE ? ORDER BY id DESC LIMIT 5').bind(like, like)),
     all(db.prepare('SELECT id, name AS title, discord AS sub FROM players WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(discord,\'\')) LIKE ? OR LOWER(COALESCE(license,\'\')) LIKE ? ORDER BY updated_at DESC LIMIT 5').bind(like, like, like)),
     all(db.prepare('SELECT id, title, status AS sub FROM dev_tasks WHERE LOWER(title) LIKE ? OR LOWER(COALESCE(body,\'\')) LIKE ? ORDER BY updated_at DESC LIMIT 6').bind(like, like)),
     all(db.prepare('SELECT id, title, category AS sub FROM dev_docs WHERE LOWER(title) LIKE ? OR LOWER(COALESCE(body,\'\')) LIKE ? ORDER BY updated_at DESC LIMIT 5').bind(like, like)),
-    all(db.prepare('SELECT id, name AS title, status AS sub FROM dev_resources WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(notes,\'\')) LIKE ? ORDER BY name LIMIT 5').bind(like, like))
+    all(db.prepare('SELECT id, name AS title, status AS sub FROM dev_resources WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(notes,\'\')) LIKE ? ORDER BY name LIMIT 5').bind(like, like)),
+    all(db.prepare('SELECT id, title, CASE area WHEN \'social\' THEN \'Social Media\' WHEN \'events\' THEN \'Events\' WHEN \'frak\' THEN \'Fraktionen\' WHEN \'docs\' THEN \'Teamdokumente\' ELSE \'Projekt\' END AS sub FROM plan_items WHERE LOWER(title) LIKE ? OR LOWER(COALESCE(data,\'\')) LIKE ? ORDER BY updated_at DESC LIMIT 8').bind(like, like))
   ]);
   const tag = (type, rows) => rows.map((r) => ({ type, ...r }));
-  return json({ results: [...tag('bewerbung', apps), ...tag('spieler', players), ...tag('aufgabe', tasks), ...tag('wiki', docs), ...tag('script', res)] });
+  return json({ results: [...tag('bewerbung', apps), ...tag('spieler', players), ...tag('aufgabe', tasks), ...tag('wiki', docs), ...tag('script', res), ...tag('plan', plan)] });
 }
 
 // ---------------------------------------------------------------- Übersicht & Pinnwand
@@ -675,6 +702,10 @@ async function addSanction({ request, env, params, ctx }) {
     db.prepare('UPDATE players SET updated_at = ? WHERE id = ?').bind(now(), id),
     act(db, me, 'spieler', 'player', id, `hat ${q(p.name)} sanktioniert: ${SANCTION_LABEL[type]}${duration && type === 'ban' ? ' (' + duration + ')' : ''}`)
   ]);
+  if (type === 'ban' || type === 'permaban' || type === 'kick') {
+    const full = await db.prepare('SELECT license FROM players WHERE id = ?').bind(id).first();
+    try { await queueKickForLicense(db, full && full.license, type === 'kick' ? `Gekickt: ${reason}` : `Gebannt (${duration}): ${reason}`, me.id); } catch {}
+  }
   if (type === 'ban' || type === 'permaban') {
     await discordNotify(env, ctx, { title: `🔨 ${SANCTION_LABEL[type]}: ${p.name}`, color: 0xff5a6e, description: `**Grund:** ${reason}\n**Dauer:** ${duration}\n**Von:** ${me.name}` });
   }
@@ -706,7 +737,7 @@ const NEWS_TAGS = ['Ankündigung', 'Update', 'Event', 'Team', 'Changelog', 'Rele
 async function getPublicNews({ env }) {
   await ensureSchema(env.DB);
   const rows = await all(env.DB.prepare('SELECT id, title, body, tag, pinned, created_at FROM news WHERE published = 1 ORDER BY pinned DESC, id DESC LIMIT 4'));
-  return new Response(JSON.stringify({ rows }), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=30' } });
+  return new Response(JSON.stringify({ rows }), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=30', 'Access-Control-Allow-Origin': '*' } });
 }
 async function listNews({ request, env }) {
   await requireAdmin(request, env);
@@ -1037,6 +1068,7 @@ const LAUNCHER_IMAGES = ['', 'gallery/01-late-night-ride.jpg', 'gallery/02-sunse
 const LAUNCHER_DEFAULT = {
   locked: true, releaseDate: null, serverCode: 'qqabgvz', connect: '', discord: 'https://discord.gg/q9kBzXP9va', website: '',
   notice: { text: '', style: 'info', link: '' }, newsSource: 'launcher', news: [],
+  team: [], changelog: [], gallery: [], rulesSource: 'website', discordAppId: '', banCheck: true,
   download: { url: 'https://www.dropbox.com/scl/fi/jlrknch6vuxjc01t0plbf/Real-Life-Southland-Setup-1.6.0.exe?rlkey=1azaxh4ahkkrcyo0ovikppefw&st=sejctbcj&dl=1', version: '1.6.0', size: '', sha256: '' }, updated_at: null, updated_by: null
 };
 async function getLauncherSettings(db) {
@@ -1051,7 +1083,7 @@ async function getPublicLauncher({ env, url }) {
   const s = await getLauncherSettings(db);
   const out = { locked: !!s.locked, releaseDate: s.releaseDate || null, serverCode: s.serverCode, connect: s.connect || null, discord: s.discord };
   if (s.website) out.website = s.website;
-  else out.website = url.origin + '/';
+  else out.website = env.SITE_URL ? env.SITE_URL.replace(/\/$/, '') + '/' : url.origin + '/';
   out.download = { url: s.download.url || null, version: s.download.version || null, size: s.download.size || null, sha256: s.download.sha256 || null };
   out.notice = s.notice.text ? { text: s.notice.text, style: s.notice.style, link: s.notice.link || null } : null;
   if (s.newsSource === 'website') {
@@ -1062,7 +1094,31 @@ async function getPublicLauncher({ env, url }) {
       ...(i === 0 ? { image: 'gallery/01-late-night-ride.jpg' } : {})
     }));
   } else if (s.news.length) out.news = s.news;
+  if (s.team.length) out.team = s.team;
+  if (s.changelog.length) out.changelog = s.changelog;
+  if (s.gallery.length) out.gallery = s.gallery;
+  if (s.rulesSource === 'website') {
+    const row = await db.prepare('SELECT data FROM rules_versions ORDER BY id DESC LIMIT 1').first().catch(() => null);
+    const rd = row ? parseJson(row.data, null) : null;
+    if (rd && Array.isArray(rd.chapters) && rd.chapters.length) out.rules = rd.chapters.filter((c) => c.rules && c.rules.length).map((c) => ({ title: c.title || 'Regeln', items: c.rules.map((r) => [r.title || '', r.text || '']) }));
+  }
+  if (s.discordAppId) out.discordAppId = s.discordAppId;
+  out.banCheck = s.banCheck !== false;
+  if (Array.isArray(s.tips) && s.tips.length) out.tips = s.tips;
   return new Response(JSON.stringify(out, null, 2), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' } });
+}
+
+// Launcher fragt mit der Discord-ID nach, ob der Spieler gebannt ist (ID kommt vom lokalen Discord)
+async function launcherBanCheck({ env, url }) {
+  const db = env.DB; await ensureSchema(db);
+  const dc = String(url.searchParams.get('discord') || '').replace(/\D/g, '').slice(0, 22);
+  const head = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' };
+  if (dc.length < 15) return new Response(JSON.stringify({ banned: false }), { headers: head });
+  const p = await db.prepare("SELECT id FROM players WHERE discord = ? OR discord = 'discord:' || ? LIMIT 1").bind(dc, dc).first();
+  const s = p ? await db.prepare("SELECT type, reason, expires_at FROM sanctions WHERE player_id = ? AND type IN ('ban','permaban') AND active = 1 AND (expires_at IS NULL OR expires_at > ?) ORDER BY expires_at IS NULL DESC, expires_at DESC LIMIT 1").bind(p.id, now()).first() : null;
+  const set = await getLauncherSettings(db);
+  const out = s ? { banned: true, permanent: s.type === 'permaban' || !s.expires_at, reason: s.reason, until: s.expires_at, discord: set.discord } : { banned: false };
+  return new Response(JSON.stringify(out), { headers: head });
 }
 
 async function getLauncherAdmin({ request, env }) {
@@ -1091,6 +1147,16 @@ async function saveLauncher({ request, env }) {
     connect: str(b.connect, 80), discord: urlOk(b.discord), website: urlOk(b.website),
     notice: { text: str(b.notice?.text, 200), style: pick(b.notice?.style, NOTICE_STYLES, 'info'), link: urlOk(b.notice?.link) },
     newsSource: b.newsSource === 'website' ? 'website' : 'launcher', news,
+    team: (Array.isArray(b.team) ? b.team : []).slice(0, 40).map((m) => { const o = { name: str(m.name, 40), role: str(m.role, 60) }; const a = str(m.avatar, 300); if (a && /^https:\/\/\S+$/.test(a)) o.avatar = a; return o; }).filter((m) => m.name),
+    changelog: (Array.isArray(b.changelog) ? b.changelog : []).slice(0, 40).map((c) => ({
+      version: str(c.version, 30), type: c.type === 'server' ? 'server' : 'launcher', date: str(c.date, 30), title: str(c.title, 120),
+      changes: (Array.isArray(c.changes) ? c.changes : []).slice(0, 30).map((x) => [pick(Array.isArray(x) ? x[0] : '', ['neu', 'fix', 'änderung'], 'neu'), str(Array.isArray(x) ? x[1] : x, 300)]).filter((x) => x[1])
+    })).filter((c) => c.title || c.version),
+    gallery: (Array.isArray(b.gallery) ? b.gallery : []).slice(0, 40).map((g) => ({ file: urlOk(g.file), title: str(g.title, 80), big: !!g.big })).filter((g) => g.file),
+    rulesSource: b.rulesSource === 'launcher' ? 'launcher' : 'website',
+    discordAppId: (() => { const v = str(b.discordAppId, 25).trim(); if (v && !/^\d{15,22}$/.test(v)) throw new HttpError('Die Discord Application ID besteht nur aus Ziffern (17–20 Stellen).'); return v; })(),
+    banCheck: b.banCheck !== false,
+    tips: (Array.isArray(b.tips) ? b.tips : String(b.tips || '').split('\n')).map((t) => str(t, 160)).filter(Boolean).slice(0, 30),
     download: {
       url: urlOk(b.download?.url).replace(/([?&])dl=0(&|$)/, '$1dl=1$2'),
       version: str(b.download?.version, 20), size: str(b.download?.size, 20),
@@ -1103,6 +1169,9 @@ async function saveLauncher({ request, env }) {
   if (s.releaseDate !== old.releaseDate) changes.push(s.releaseDate ? 'Release-Datum gesetzt' : 'Release-Datum entfernt');
   if (s.notice.text !== old.notice.text) changes.push(s.notice.text ? 'Hinweis geändert' : 'Hinweis entfernt');
   if (JSON.stringify(s.news) !== JSON.stringify(old.news) || s.newsSource !== old.newsSource) changes.push('News geändert');
+  if (JSON.stringify(s.team) !== JSON.stringify(old.team)) changes.push('Team geändert');
+  if (JSON.stringify(s.changelog) !== JSON.stringify(old.changelog)) changes.push('Changelog geändert');
+  if (JSON.stringify(s.gallery) !== JSON.stringify(old.gallery)) changes.push('Galerie geändert');
   if (s.download.url !== old.download.url || s.download.version !== old.download.version) changes.push(`Download auf Version ${s.download.version || '?'} gesetzt`);
   await db.batch([
     db.prepare("INSERT INTO settings (key, value) VALUES ('launcher', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(JSON.stringify(s)),
@@ -1216,7 +1285,7 @@ async function addTeamRecord({ request, env, params, ctx }) {
   if (len(text) < 3) throw new HttpError('Schreib kurz, worum es geht.');
   await db.batch([
     db.prepare('INSERT INTO team_records (admin_id, kind, text, by_id, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, kind, text, me.id, now()),
-    act(db, me, 'team', 'profile', id, kind === 'lob' ? `hat ${q(t.name)} gelobt 🌟` : `hat in der Teamakte von ${q(t.name)} etwas vermerkt`)
+    act(db, me, 'team', 'profile', id, kind === 'lob' ? `hat ${q(t.name)} gelobt 🌟` : 'hat etwas in einer Teamakte vermerkt')
   ]);
   return json({ ok: true }, 201);
 }
@@ -1637,7 +1706,559 @@ async function saveSocials({ request, env }) {
   return json({ ok: true });
 }
 
+// ---------------------------------------------------------------- FiveM-Server ⇄ Panel
+// Der Ingame-Admin-Menü-Resource (rls_admin) spricht mit diesen Endpunkten. Schutz: Server-Schlüssel
+// im Header „X-RLS-Key“. Der Schlüssel wird im Panel (Einstellungen) erzeugt, gespeichert wird nur sein Hash.
+PANEL_SCHEMA.push(
+  `CREATE TABLE IF NOT EXISTS server_commands (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, payload TEXT, created_by INTEGER, created_at TEXT NOT NULL, delivered_at TEXT)`,
+  `CREATE TABLE IF NOT EXISTS dev_coords (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, category TEXT, x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL, h REAL, admin_id INTEGER, admin_name TEXT, created_at TEXT NOT NULL)`
+);
+PANEL_SCHEMA.push(
+  `CREATE TABLE IF NOT EXISTS server_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, text TEXT NOT NULL, player TEXT, admin TEXT, x REAL, y REAL, z REAL, created_at TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_server_logs_created ON server_logs (created_at)`,
+  `CREATE TABLE IF NOT EXISTS server_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, name TEXT NOT NULL, license TEXT, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offen', claimed_by TEXT, x REAL, y REAL, z REAL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+);
+COLUMN_MIGRATIONS.push(['sanctions', 'ingame_admin', 'TEXT']);
+COLUMN_MIGRATIONS.push(['server_reports', 'clip_url', 'TEXT']);
+
+const getSetting = async (db, key) => (await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first())?.value ?? null;
+const putSetting = (db, key, value) => db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(key, value);
+const parseJson = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0; };
+const cleanLicense = (v) => str(v, 80).replace(/^license:/, '');
+
+async function requireServer(request, env) {
+  await ensureSchema(env.DB);
+  const key = request.headers.get('X-RLS-Key') || '';
+  const hash = await getSetting(env.DB, 'server_key_hash');
+  if (!hash || !key || !safeEqual(await sha256(key), hash)) throw new HttpError('Server-Schlüssel fehlt oder ist falsch.', 401);
+}
+async function findOrCreatePlayer(db, t) {
+  const lic = cleanLicense(t.license), dc = str(t.discord, 40).replace(/^discord:/, ''), name = str(t.name, 60) || 'Unbekannt';
+  let p = null;
+  if (lic) p = await db.prepare("SELECT * FROM players WHERE license = ? OR license = 'license:' || ? LIMIT 1").bind(lic, lic).first();
+  if (!p && dc) p = await db.prepare('SELECT * FROM players WHERE discord = ? LIMIT 1').bind(dc).first();
+  if (p) {
+    // Discord-ID nachtragen, damit der Launcher Bans erkennt
+    if (dc && /^\d{15,22}$/.test(dc) && !/^\d{15,22}$/.test(String(p.discord || ''))) await db.prepare('UPDATE players SET discord = ? WHERE id = ?').bind(dc, p.id).run();
+    return p;
+  }
+  const r = await db.prepare('INSERT INTO players (name, discord, license, notes, watch, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 0, NULL, ?, ?)')
+    .bind(name, dc, lic ? 'license:' + lic : '', 'Automatisch angelegt durch das Ingame-Admin-Menü.', now(), now()).run();
+  return { id: r.meta.last_row_id, name };
+}
+async function queueKickForLicense(db, license, reason, by) {
+  const lic = cleanLicense(license); if (!lic) return;
+  const live = parseJson(await getSetting(db, 'server_live'), null);
+  const hit = live && (live.players || []).find((p) => cleanLicense(p.license) === lic);
+  if (hit) await db.prepare("INSERT INTO server_commands (type, payload, created_by, created_at) VALUES ('kick', ?, ?, ?)").bind(JSON.stringify({ target: hit.id, reason }), by || null, now()).run();
+}
+
+// ---------- vom FiveM-Server aufgerufen
+async function serverSync({ request, env }) {
+  await requireServer(request, env);
+  const b = await readBody(request);
+  const resources = (Array.isArray(b.resources) ? b.resources : []).slice(0, 600).map((r) => ({ name: str(r.name, 80), state: str(r.state, 20), version: str(r.version, 30), author: str(r.author, 60), description: str(r.description, 140) })).filter((r) => r.name);
+  const items = (Array.isArray(b.items) ? b.items : []).slice(0, 3000).map((i) => ({ name: str(i.name, 60), label: str(i.label, 80), weight: num(i.weight) })).filter((i) => i.name);
+  const info = { name: str(b.info?.name, 120), maxPlayers: parseInt(b.info?.maxPlayers, 10) || 0, framework: str(b.info?.framework, 40), inventory: str(b.info?.inventory, 40) };
+  await putSetting(env.DB, 'server_state', JSON.stringify({ resources, items, info, synced_at: now() })).run();
+  return json({ ok: true, resources: resources.length, items: items.length });
+}
+async function takeCommands(db) {
+  const cmds = await all(db.prepare('SELECT id, type, payload FROM server_commands WHERE delivered_at IS NULL AND created_at > ? ORDER BY id LIMIT 20').bind(isoAgo(10 * 60e3)));
+  if (cmds.length) await db.prepare(`UPDATE server_commands SET delivered_at = ? WHERE id IN (${cmds.map(() => '?').join(',')})`).bind(now(), ...cmds.map((c) => c.id)).run();
+  return cmds.map((c) => ({ id: c.id, type: c.type, ...parseJson(c.payload, {}) }));
+}
+async function serverHeartbeat({ request, env }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request);
+  const players = (Array.isArray(b.players) ? b.players : []).slice(0, 2048).map((p) => ({ id: parseInt(p.id, 10) || 0, name: str(p.name, 60), ping: parseInt(p.ping, 10) || 0, job: str(p.job, 60), group: str(p.group, 30), license: cleanLicense(p.license), discord: str(p.discord, 40).replace(/^discord:/, ''), x: num(p.x), y: num(p.y), z: num(p.z), staff: !!p.staff, dead: !!p.dead, veh: str(p.veh, 30) }));
+  const restartIn = b.restartIn === undefined || b.restartIn === null ? null : Math.max(0, parseInt(b.restartIn, 10) || 0);
+  await putSetting(db, 'server_live', JSON.stringify({ players, maxPlayers: parseInt(b.maxPlayers, 10) || 0, uptime: parseInt(b.uptime, 10) || 0, at: now(), restartAt: restartIn === null ? null : new Date(Date.now() + restartIn * 1000).toISOString(), restartReason: str(b.restartReason, 120), maintenance: !!b.maintenance })).run();
+  return json({ ok: true, commands: await takeCommands(db), maintenance: parseJson(await getSetting(db, 'server_maintenance'), { on: false }) });
+}
+// schneller Abruf (alle paar Sekunden), damit Befehle aus dem Panel sofort ingame ankommen
+async function serverCommands({ request, env }) {
+  await requireServer(request, env);
+  return json({ ok: true, commands: await takeCommands(env.DB), maintenance: parseJson(await getSetting(env.DB, 'server_maintenance'), { on: false }) });
+}
+// Wartungsmodus wurde ingame umgeschaltet → im Panel merken, damit er nach einem Neustart erhalten bleibt
+async function serverMaintenance({ request, env }) {
+  await requireServer(request, env);
+  const b = await readBody(request);
+  await env.DB.batch([
+    putSetting(env.DB, 'server_maintenance', JSON.stringify({ on: !!b.on, reason: str(b.reason, 160), by: str(b.by, 60) })),
+    act(env.DB, null, 'server', 'server', null, `🎮 ${str(b.by, 60) || 'Admin'} (ingame) hat den Wartungsmodus ${b.on ? 'eingeschaltet' : 'ausgeschaltet'}`)
+  ]);
+  return json({ ok: true });
+}
+async function serverBanCheck({ request, env, url }) {
+  await requireServer(request, env);
+  const db = env.DB, lic = cleanLicense(url.searchParams.get('license')), dc = str(url.searchParams.get('discord'), 40).replace(/^discord:/, '');
+  if (!lic && !dc) return json({ banned: false });
+  const p = await db.prepare("SELECT id, name FROM players WHERE (? <> '' AND (license = ? OR license = 'license:' || ?)) OR (? <> '' AND discord = ?) LIMIT 1").bind(lic, lic, lic, dc, dc).first();
+  if (!p) return json({ banned: false });
+  const s = await db.prepare("SELECT type, reason, expires_at FROM sanctions WHERE player_id = ? AND type IN ('ban','permaban') AND active = 1 AND (expires_at IS NULL OR expires_at > ?) ORDER BY expires_at IS NULL DESC, expires_at DESC LIMIT 1").bind(p.id, now()).first();
+  return json(s ? { banned: true, permanent: s.type === 'permaban' || !s.expires_at, reason: s.reason, until: s.expires_at } : { banned: false });
+}
+async function serverSanction({ request, env, ctx }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request);
+  const type = pick(b.type, ['hinweis', 'verwarnung', 'kick', 'ban', 'permaban'], '');
+  const reason = str(b.reason, 1000) || 'Kein Grund angegeben', admin = str(b.admin, 60) || 'Admin';
+  if (!type) throw new HttpError('Unbekannte Sanktion.');
+  const p = await findOrCreatePlayer(db, b.target || {});
+  let expires = null, duration = null;
+  if (type === 'ban') { const h = Math.min(Math.max(Number(b.hours) || 24, 1), 24 * 365); expires = new Date(Date.now() + h * 3600e3).toISOString(); duration = h < 24 ? `${h} Std.` : `${Math.round(h / 24)} Tag${h === 24 ? '' : 'e'}`; }
+  if (type === 'permaban') duration = 'permanent';
+  await db.batch([
+    db.prepare('INSERT INTO sanctions (player_id, type, reason, duration, expires_at, active, admin_id, created_at, ingame_admin) VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)').bind(p.id, type, reason, duration, expires, now(), admin),
+    db.prepare('UPDATE players SET updated_at = ? WHERE id = ?').bind(now(), p.id),
+    act(db, null, 'spieler', 'player', p.id, `🎮 ${admin} (ingame) hat ${q(p.name)} sanktioniert: ${SANCTION_LABEL[type]}${type === 'ban' ? ' (' + duration + ')' : ''}`)
+  ]);
+  if (type === 'ban' || type === 'permaban') await discordNotify(env, ctx, { title: `🔨 ${SANCTION_LABEL[type]}: ${p.name}`, color: 0xff5a6e, description: `**Grund:** ${reason}\n**Dauer:** ${duration}\n**Von:** ${admin} (ingame)` });
+  return json({ ok: true, player_id: p.id, until: expires });
+}
+async function serverCoords({ request, env }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request);
+  const label = str(b.label, 80) || 'Ohne Namen';
+  await db.batch([
+    db.prepare('INSERT INTO dev_coords (label, category, x, y, z, h, admin_id, admin_name, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)').bind(label, str(b.category, 40) || 'Allgemein', num(b.x), num(b.y), num(b.z), b.h === undefined || b.h === null ? null : num(b.h), str(b.admin, 60), now()),
+    act(db, null, 'dev', 'coords', null, `🎮 ${str(b.admin, 60) || 'Admin'} (ingame) hat die Koordinate ${q(label)} gespeichert`)
+  ]);
+  return json({ ok: true });
+}
+async function serverLog({ request, env }) {
+  await requireServer(request, env);
+  const b = await readBody(request);
+  const admin = str(b.admin, 60) || 'Admin', text = str(b.text, 240);
+  await env.DB.batch([
+    act(env.DB, null, 'server', 'server', null, `🎮 ${admin} (ingame) ${text}`),
+    env.DB.prepare('INSERT INTO server_logs (kind, text, player, admin, created_at) VALUES (?, ?, ?, ?, ?)').bind('admin', `${admin} ${text}`, str(b.player, 60), admin, now())
+  ]);
+  return json({ ok: true });
+}
+
+// ---------- im Panel
+async function getServerAdmin({ request, env }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB;
+  const [state, live, keySet, coords, list, cmds] = await Promise.all([
+    getSetting(db, 'server_state'), getSetting(db, 'server_live'), getSetting(db, 'server_key_hash'),
+    all(db.prepare('SELECT c.*, COALESCE(a.name, c.admin_name) AS by_name FROM dev_coords c LEFT JOIN admins a ON a.id = c.admin_id ORDER BY c.id DESC LIMIT 500')),
+    all(db.prepare('SELECT LOWER(name) AS n FROM dev_resources')),
+    all(db.prepare('SELECT c.id, c.type, c.payload, c.created_at, c.delivered_at, a.name AS by_name FROM server_commands c LEFT JOIN admins a ON a.id = c.created_by ORDER BY c.id DESC LIMIT 10'))
+  ]);
+  const [logs, reports] = await Promise.all([
+    all(db.prepare('SELECT id, kind, text, player, admin, x, y, z, created_at FROM server_logs ORDER BY id DESC LIMIT 300')),
+    all(db.prepare("SELECT * FROM server_reports WHERE status <> 'erledigt' OR updated_at > ? ORDER BY CASE status WHEN 'offen' THEN 0 WHEN 'angenommen' THEN 1 ELSE 2 END, id DESC LIMIT 60").bind(isoAgo(864e5)))
+  ]);
+  const st = parseJson(state, null), lv = parseJson(live, null), inList = new Set(list.map((r) => r.n));
+  const online = !!(lv && lv.at && lv.at > isoAgo(150e3));
+  return json({
+    keySet: !!keySet, owner: me.role === 'owner', online, maintenance: parseJson(await getSetting(db, 'server_maintenance'), { on: false }), live: lv, info: st?.info || null, synced_at: st?.synced_at || null,
+    resources: (st?.resources || []).map((r) => ({ ...r, inList: inList.has(r.name.toLowerCase()) })), items: st?.items || [], coords,
+    commands: cmds.map((c) => ({ ...c, payload: parseJson(c.payload, {}) })), logs, reports
+  });
+}
+async function createServerKey({ request, env }) {
+  const me = await requireAdmin(request, env, true);
+  const key = 'rls_' + randomString(40, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789');
+  await env.DB.batch([putSetting(env.DB, 'server_key_hash', await sha256(key)), act(env.DB, me, 'team', 'settings', null, 'hat einen neuen Server-Schlüssel für das Ingame-Menü erzeugt')]);
+  return json({ ok: true, key });
+}
+async function sendServerCommand({ request, env }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, b = await readBody(request);
+  let payload, text;
+  if (b.type === 'announce') { const msg = str(b.text, 240); if (len(msg) < 2) throw new HttpError('Was soll angekündigt werden?'); payload = { text: msg, by: me.name }; text = `hat ingame angekündigt: ${q(msg)}`; }
+  else if (b.type === 'kick') { const t = parseInt(b.target, 10); if (!t) throw new HttpError('Welcher Spieler?'); payload = { target: t, reason: str(b.reason, 200) || 'Vom Team gekickt', by: me.name }; text = `hat Spieler-ID ${t} vom Server gekickt (${payload.reason})`; }
+  else if (['heal', 'revive', 'freeze', 'unfreeze', 'message'].includes(b.type)) {
+    const t = parseInt(b.target, 10); if (!t) throw new HttpError('Welcher Spieler?');
+    payload = { target: t, by: me.name };
+    if (b.type === 'message') { payload.text = str(b.text, 240); if (len(payload.text) < 2) throw new HttpError('Was willst du schreiben?'); }
+    text = { heal: `hat Spieler-ID ${t} aus dem Panel geheilt`, revive: `hat Spieler-ID ${t} aus dem Panel wiederbelebt`, freeze: `hat Spieler-ID ${t} aus dem Panel eingefroren`, unfreeze: `hat Spieler-ID ${t} aus dem Panel aufgetaut`, message: `hat Spieler-ID ${t} eine Nachricht geschickt: ${q(payload.text || '')}` }[b.type];
+  } else if (b.type === 'resource') {
+    if (me.role !== 'owner') throw new HttpError('Ressourcen starten und stoppen darf nur der Owner.', 403);
+    const what = pick(b.what, ['start', 'stop', 'restart'], ''), name = str(b.name, 80);
+    if (!what || !/^[\w.-]+$/.test(name)) throw new HttpError('Unbekannte Ressource.');
+    payload = { what, name, by: me.name }; text = `hat die Ressource ${q(name)} ${({ start: 'gestartet', stop: 'gestoppt', restart: 'neu gestartet' })[what]}`;
+  } else if (b.type === 'sync') { payload = { by: me.name }; text = 'hat die Server-Daten neu angefordert'; }
+  else if (['restart', 'cancelRestart', 'kickall', 'maintenance'].includes(b.type)) {
+    if (me.role !== 'owner') throw new HttpError('Server-Steuerung darf nur der Owner.', 403);
+    if (b.type === 'restart') { const m = Math.max(0, Math.min(60, parseInt(b.minutes, 10) || 0)); payload = { minutes: m, reason: str(b.reason, 120), by: me.name }; text = `hat einen Server-Neustart ${m ? 'in ' + m + ' Min.' : 'sofort'} ausgelöst${payload.reason ? ' (' + payload.reason + ')' : ''}`; }
+    else if (b.type === 'cancelRestart') { payload = { by: me.name }; text = 'hat den Server-Neustart abgebrochen'; }
+    else if (b.type === 'kickall') { payload = { reason: str(b.reason, 200), by: me.name }; text = 'hat alle Spieler vom Server gekickt'; }
+    else {
+      const on = !!b.on, reason = str(b.reason, 160);
+      await putSetting(db, 'server_maintenance', JSON.stringify({ on, reason, by: me.name })).run();
+      await act(db, me, 'server', 'server', null, `hat den Wartungsmodus ${on ? 'eingeschaltet' : 'ausgeschaltet'}`).run();
+      return json({ ok: true });
+    }
+  }
+  else throw new HttpError('Unbekannter Befehl.');
+  await db.batch([
+    db.prepare('INSERT INTO server_commands (type, payload, created_by, created_at) VALUES (?, ?, ?, ?)').bind(b.type, JSON.stringify(payload), me.id, now()),
+    act(db, me, 'server', 'server', null, text)
+  ]);
+  return json({ ok: true });
+}
+async function addCoordPanel({ request, env }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, b = await readBody(request);
+  const label = str(b.label, 80); if (len(label) < 2) throw new HttpError('Gib der Koordinate einen Namen.');
+  const m = String(b.vector || '').match(/-?\d+(?:\.\d+)?/g);
+  if (!m || m.length < 3) throw new HttpError('Füge die Koordinate ein, z. B. vector3(215.76, -810.12, 30.73).');
+  await db.batch([
+    db.prepare('INSERT INTO dev_coords (label, category, x, y, z, h, admin_id, admin_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(label, str(b.category, 40) || 'Allgemein', num(m[0]), num(m[1]), num(m[2]), m[3] !== undefined ? num(m[3]) : null, me.id, me.name, now()),
+    act(db, me, 'dev', 'coords', null, `hat die Koordinate ${q(label)} gespeichert`)
+  ]);
+  return json({ ok: true }, 201);
+}
+async function deleteCoord({ request, env, params }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, id = Number(params.id);
+  const c = await db.prepare('SELECT label FROM dev_coords WHERE id = ?').bind(id).first();
+  if (!c) return json({ ok: true });
+  await db.batch([db.prepare('DELETE FROM dev_coords WHERE id = ?').bind(id), act(db, me, 'dev', 'coords', null, `hat die Koordinate ${q(c.label)} gelöscht`)]);
+  return json({ ok: true });
+}
+async function importResources({ request, env }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, b = await readBody(request);
+  const st = parseJson(await getSetting(db, 'server_state'), null);
+  const want = new Set((Array.isArray(b.names) ? b.names : []).map((n) => String(n).toLowerCase()));
+  const have = new Set((await all(db.prepare('SELECT LOWER(name) AS n FROM dev_resources'))).map((r) => r.n));
+  const add = (st?.resources || []).filter((r) => want.has(r.name.toLowerCase()) && !have.has(r.name.toLowerCase())).slice(0, 300);
+  if (!add.length) return json({ ok: true, added: 0 });
+  await db.batch([
+    ...add.map((r) => db.prepare('INSERT INTO dev_resources (name, version, kind, status, source, notes, admin_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(r.name, r.version, /^esx_|^es_extended/.test(r.name) ? 'ESX' : 'Sonstiges', r.state === 'started' ? 'aktiv' : 'aus', '', [r.author && 'Autor: ' + r.author, r.description].filter(Boolean).join(' · '), me.id, now())),
+    act(db, me, 'dev', 'resource', null, `hat ${add.length} Ressource${add.length === 1 ? '' : 'n'} vom Server in die Scripts-Liste übernommen`)
+  ]);
+  return json({ ok: true, added: add.length });
+}
+
+// ---------- Logs, Reports, Akte, Bans (vom FiveM-Server)
+const LOG_KINDS = ['join', 'leave', 'death', 'admin', 'report', 'chat', 'resource'];
+async function serverLogs({ request, env }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request);
+  const logs = (Array.isArray(b.logs) ? b.logs : []).slice(0, 100).map((l) => ({ kind: pick(l.kind, LOG_KINDS, 'admin'), text: str(l.text, 300), player: str(l.player, 60), admin: str(l.admin, 60), x: l.x == null ? null : num(l.x), y: l.y == null ? null : num(l.y), z: l.z == null ? null : num(l.z) })).filter((l) => l.text);
+  if (!logs.length) return json({ ok: true, saved: 0 });
+  await db.batch([
+    ...logs.map((l) => db.prepare('INSERT INTO server_logs (kind, text, player, admin, x, y, z, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(l.kind, l.text, l.player, l.admin, l.x, l.y, l.z, now())),
+    db.prepare('DELETE FROM server_logs WHERE created_at < ?').bind(isoAgo(14 * 864e5))
+  ]);
+  return json({ ok: true, saved: logs.length });
+}
+async function serverReport({ request, env, ctx }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request);
+  const text = str(b.text, 500), name = str(b.name, 60) || 'Unbekannt';
+  if (len(text) < 3) throw new HttpError('Report ist leer.');
+  const r = await db.prepare('INSERT INTO server_reports (server_id, name, license, text, status, x, y, z, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(parseInt(b.id, 10) || null, name, cleanLicense(b.license), text, 'offen', b.x == null ? null : num(b.x), b.y == null ? null : num(b.y), b.z == null ? null : num(b.z), now(), now()).run();
+  await act(db, null, 'server', 'server', null, `🆘 Neuer Report von ${q(name)}: ${q(text.slice(0, 120))}`).run();
+  return json({ ok: true, id: r.meta.last_row_id });
+}
+async function serverReportUpdate({ request, env, params }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request), id = Number(params.id);
+  const status = pick(b.status, ['offen', 'angenommen', 'erledigt'], '');
+  if (!status) throw new HttpError('Unbekannter Status.');
+  const clip = /^https?:\/\/[^\s"'<>]{4,250}$/.test(String(b.clip || '')) ? String(b.clip) : null;
+  await db.prepare('UPDATE server_reports SET status = ?, claimed_by = COALESCE(?, claimed_by), clip_url = COALESCE(?, clip_url), updated_at = ? WHERE id = ?').bind(status, str(b.admin, 60) || null, clip, now(), id).run();
+  return json({ ok: true });
+}
+async function serverReports({ request, env }) {
+  await requireServer(request, env);
+  return json({ rows: await all(env.DB.prepare("SELECT * FROM server_reports WHERE status <> 'erledigt' AND created_at > ? ORDER BY id DESC LIMIT 50").bind(isoAgo(864e5))) });
+}
+async function serverPlayerFile({ request, env, url }) {
+  await requireServer(request, env);
+  const db = env.DB, lic = cleanLicense(url.searchParams.get('license'));
+  if (!lic) return json({ found: false });
+  const p = await db.prepare("SELECT id, name, notes, watch, created_at FROM players WHERE license = ? OR license = 'license:' || ? LIMIT 1").bind(lic, lic).first();
+  if (!p) return json({ found: false });
+  const sanctions = await all(db.prepare('SELECT s.id, s.type, s.reason, s.duration, s.expires_at, s.active, s.created_at, COALESCE(a.name, s.ingame_admin) AS by_name FROM sanctions s LEFT JOIN admins a ON a.id = s.admin_id WHERE s.player_id = ? ORDER BY s.id DESC LIMIT 15').bind(p.id));
+  return json({ found: true, player: p, sanctions });
+}
+async function serverBans({ request, env }) {
+  await requireServer(request, env);
+  const rows = await all(env.DB.prepare("SELECT s.id, s.type, s.reason, s.duration, s.expires_at, s.created_at, p.name, COALESCE(a.name, s.ingame_admin) AS by_name FROM sanctions s JOIN players p ON p.id = s.player_id LEFT JOIN admins a ON a.id = s.admin_id WHERE s.type IN ('ban','permaban') AND s.active = 1 AND (s.expires_at IS NULL OR s.expires_at > ?) ORDER BY s.id DESC LIMIT 100").bind(now()));
+  return json({ rows });
+}
+async function serverUnban({ request, env }) {
+  await requireServer(request, env);
+  const db = env.DB, b = await readBody(request), id = parseInt(b.id, 10), admin = str(b.admin, 60) || 'Admin';
+  const s = await db.prepare("SELECT s.id, p.id AS pid, p.name FROM sanctions s JOIN players p ON p.id = s.player_id WHERE s.id = ? AND s.type IN ('ban','permaban')").bind(id).first();
+  if (!s) throw new HttpError('Ban nicht gefunden.', 404);
+  await db.batch([
+    db.prepare('UPDATE sanctions SET active = 0, lifted_by = NULL, lifted_at = ? WHERE id = ?').bind(now(), id),
+    act(db, null, 'spieler', 'player', s.pid, `🎮 ${admin} (ingame) hat den Ban von ${q(s.name)} aufgehoben`)
+  ]);
+  return json({ ok: true });
+}
+
+// ---------- im Panel: Logs & Reports
+async function setReportPanel({ request, env, params }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, b = await readBody(request), id = Number(params.id);
+  const status = pick(b.status, ['offen', 'angenommen', 'erledigt'], '');
+  if (!status) throw new HttpError('Unbekannter Status.');
+  const r = await db.prepare('SELECT name FROM server_reports WHERE id = ?').bind(id).first();
+  if (!r) throw new HttpError('Report nicht gefunden.', 404);
+  await db.batch([
+    db.prepare('UPDATE server_reports SET status = ?, claimed_by = ?, updated_at = ? WHERE id = ?').bind(status, status === 'offen' ? null : me.name + ' (Web)', now(), id),
+    db.prepare('INSERT INTO server_commands (type, payload, created_by, created_at) VALUES (?, ?, ?, ?)').bind('report', JSON.stringify({ report: id, status, by: me.name }), me.id, now()),
+    act(db, me, 'server', 'server', null, `hat den Report von ${q(r.name)} auf „${status}“ gesetzt`)
+  ]);
+  return json({ ok: true });
+}
+
 // ---------------------------------------------------------------- Router
+
+// ---------------------------------------------------------------- Planung: Social Media, Events, Fraktionen, Teamdokumente, Projekt
+// Ein gemeinsamer Speicher für alle Planungs-Reiter. Feste Felder (Titel, Status, Datum, Zuständig) als Spalten,
+// alles andere als JSON in "data". Welche Bereiche und Reiter es gibt, steht hier – das Panel kennt die Felder.
+PANEL_SCHEMA.push(
+  `CREATE TABLE IF NOT EXISTS plan_items (id INTEGER PRIMARY KEY AUTOINCREMENT, area TEXT NOT NULL, tab TEXT NOT NULL, title TEXT NOT NULL, status TEXT, date TEXT, owner_id INTEGER, data TEXT, sort INTEGER NOT NULL DEFAULT 0, created_by INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_plan_area ON plan_items(area, tab)`
+);
+const PLAN = {
+  social: { name: 'Social Media', tabs: { posts: 'Beitrag', ideen: 'Idee', kampagnen: 'Kampagne', stats: 'Kennzahl', vorlagen: 'Vorlage' } },
+  events: { name: 'Events', tabs: { events: 'Event', ideen: 'Event-Idee', preise: 'Preis/Sponsor' } },
+  frak: { name: 'Fraktionen', tabs: { fraktionen: 'Fraktion', bewerbungen: 'Fraktionsbewerbung', strikes: 'Verwarnung', aktivitaet: 'Aktivitätsprüfung', gebiete: 'Gebiet' } },
+  docs: { name: 'Teamdokumente', tabs: { dokumente: 'Dokument', protokolle: 'Protokoll', onboarding: 'Einarbeitung', links: 'Link' } },
+  projekt: { name: 'Projektplanung', tabs: { ziele: 'Ziel', finanzen: 'Buchung', partner: 'Partner', feedback: 'Feedback' } }
+};
+const planRow = (r) => ({ ...r, data: parseJson(r.data, {}) });
+function planInput(b, area) {
+  const tab = str(b.tab, 30);
+  if (!PLAN[area] || !PLAN[area].tabs[tab]) throw new HttpError('Unbekannter Bereich.');
+  const title = str(b.title, 160);
+  if (!title) throw new HttpError('Bitte gib einen Titel ein.');
+  const date = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(String(b.date || '')) ? String(b.date) : null;
+  const data = JSON.stringify(b.data && typeof b.data === 'object' && !Array.isArray(b.data) ? b.data : {});
+  if (data.length > 150000) throw new HttpError('Der Eintrag ist zu groß (max. ca. 150.000 Zeichen).');
+  return { tab, title, status: str(b.status, 30) || null, date, owner_id: idOrNull(b.owner_id), data, sort: Number.isFinite(+b.sort) ? Math.round(+b.sort) : 0 };
+}
+async function listPlan({ request, env, url }) {
+  await requireAdmin(request, env);
+  const area = str(url.searchParams.get('area'), 20);
+  if (!PLAN[area]) throw new HttpError('Unbekannter Bereich.');
+  const [items, team] = await Promise.all([
+    all(env.DB.prepare('SELECT p.*, a.name AS owner_name, c.name AS creator_name FROM plan_items p LEFT JOIN admins a ON a.id = p.owner_id LEFT JOIN admins c ON c.id = p.created_by WHERE p.area = ? ORDER BY p.sort, p.id DESC').bind(area)),
+    all(env.DB.prepare('SELECT id, name FROM admins WHERE active = 1 ORDER BY name'))
+  ]);
+  return json({ items: items.map(planRow), team });
+}
+async function getPlanItem({ request, env, params }) {
+  await requireAdmin(request, env);
+  const r = await env.DB.prepare('SELECT id, area, tab, title FROM plan_items WHERE id = ?').bind(Number(params.id)).first();
+  if (!r) throw new HttpError('Diesen Eintrag gibt es nicht mehr.', 404);
+  return json({ item: r });
+}
+async function createPlan({ request, env }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, b = await readBody(request), area = str(b.area, 20), x = planInput(b, area), n = now();
+  const r = await db.prepare('INSERT INTO plan_items (area, tab, title, status, date, owner_id, data, sort, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(area, x.tab, x.title, x.status, x.date, x.owner_id, x.data, x.sort, me.id, n, n).run();
+  const id = r.meta.last_row_id;
+  await act(db, me, 'plan', 'plan', id, `hat ${PLAN[area].tabs[x.tab]} ${q(x.title)} angelegt (${PLAN[area].name})`).run();
+  return json({ ok: true, id }, 201);
+}
+async function updatePlan({ request, env, params }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, id = Number(params.id), b = await readBody(request);
+  const old = await db.prepare('SELECT * FROM plan_items WHERE id = ?').bind(id).first();
+  if (!old) throw new HttpError('Diesen Eintrag gibt es nicht mehr.', 404);
+  const x = planInput({ tab: old.tab, title: old.title, status: old.status, date: old.date, owner_id: old.owner_id, sort: old.sort, data: parseJson(old.data, {}), ...b }, old.area);
+  await db.prepare('UPDATE plan_items SET tab = ?, title = ?, status = ?, date = ?, owner_id = ?, data = ?, sort = ?, updated_at = ? WHERE id = ?')
+    .bind(x.tab, x.title, x.status, x.date, x.owner_id, x.data, x.sort, now(), id).run();
+  const what = b.status !== undefined && b.status !== old.status && Object.keys(b).length <= 2 ? `hat ${q(x.title)} auf „${x.status}“ gesetzt` : `hat ${q(x.title)} bearbeitet`;
+  if (!b.quiet) await act(db, me, 'plan', 'plan', id, `${what} (${PLAN[old.area].name})`).run();
+  return json({ ok: true });
+}
+async function deletePlan({ request, env, params }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, id = Number(params.id);
+  const old = await db.prepare('SELECT * FROM plan_items WHERE id = ?').bind(id).first();
+  if (!old) return json({ ok: true });
+  if (old.created_by !== me.id && me.role !== 'owner') throw new HttpError('Löschen darf nur, wer es angelegt hat, oder der Owner.', 403);
+  await db.batch([db.prepare('DELETE FROM plan_items WHERE id = ?').bind(id), act(db, me, 'plan', 'plan', null, `hat ${q(old.title)} gelöscht (${PLAN[old.area].name})`)]);
+  return json({ ok: true });
+}
+
+
+// ---------------------------------------------------------------- Teamwarns: Verwarnungen fürs Team mit Stufen, Punkten und Ablauf
+// Nutzt team_records (kind = 'verwarnung'), damit alte Einträge aus der Teamakte weiter zählen.
+COLUMN_MIGRATIONS.push(
+  ['team_records', 'level', 'TEXT'], ['team_records', 'points', 'INTEGER'], ['team_records', 'category', 'TEXT'],
+  ['team_records', 'expires_at', 'TEXT'], ['team_records', 'lifted_by', 'INTEGER'], ['team_records', 'lifted_at', 'TEXT'],
+  ['team_records', 'lift_reason', 'TEXT'], ['team_records', 'ack_at', 'TEXT'], ['team_records', 'statement', 'TEXT']
+);
+const TW_LEVELS = { hinweis: 0, verwarnung: 1, schwer: 2, letzte: 3 };
+const TW_LABEL = { hinweis: 'Hinweis', verwarnung: 'Verwarnung', schwer: 'Schwere Verwarnung', letzte: 'Letzte Verwarnung' };
+const TW_CATS = ['Verhalten im Support', 'Inaktivität', 'Rechte-Missbrauch', 'Umgangston', 'Regelverstoß ingame', 'Absprachen nicht eingehalten', 'Datenschutz', 'Sonstiges'];
+const twStatus = (r, n) => (r.lifted_at ? 'aufgehoben' : r.expires_at && r.expires_at < n ? 'abgelaufen' : 'aktiv');
+async function listTeamWarns({ request, env }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, owner = me.role === 'owner', n = now();
+  const rows = await all(db.prepare(`SELECT r.*, a.name AS admin_name, b.name AS by_name, l.name AS lifted_name FROM team_records r
+      JOIN admins a ON a.id = r.admin_id LEFT JOIN admins b ON b.id = r.by_id LEFT JOIN admins l ON l.id = r.lifted_by
+      WHERE r.kind = 'verwarnung' ${owner ? '' : 'AND r.admin_id = ?'} ORDER BY r.id DESC`).bind(...(owner ? [] : [me.id])));
+  const warns = rows.map((r) => {
+    const level = TW_LEVELS[r.level] !== undefined ? r.level : 'verwarnung';
+    return { id: r.id, admin_id: r.admin_id, admin_name: r.admin_name, by_name: r.by_name, level, label: TW_LABEL[level], points: r.points ?? TW_LEVELS[level], category: r.category || '', text: r.text,
+      created_at: r.created_at, expires_at: r.expires_at, status: twStatus(r, n), lifted_name: r.lifted_name, lifted_at: r.lifted_at, lift_reason: r.lift_reason, ack_at: r.ack_at, statement: r.statement };
+  });
+  const team = owner ? await all(db.prepare('SELECT a.id, a.name, p.rank FROM admins a LEFT JOIN team_profiles p ON p.admin_id = a.id WHERE a.active = 1 ORDER BY a.name')) : [];
+  return json({ owner, me: me.id, warns, team, levels: TW_LABEL, points: TW_LEVELS, categories: TW_CATS });
+}
+async function createTeamWarn({ request, env }) {
+  const me = await requireAdmin(request, env, true);
+  const db = env.DB, b = await readBody(request), id = idOrNull(b.admin_id);
+  const t = id && await db.prepare('SELECT name FROM admins WHERE id = ?').bind(id).first();
+  if (!t) throw new HttpError('Wen willst du verwarnen?');
+  if (id === me.id) throw new HttpError('Dich selbst kannst du nicht verwarnen.');
+  const level = pick(b.level, Object.keys(TW_LEVELS), ''), text = str(b.text, 2000), cat = pick(b.category, TW_CATS, 'Sonstiges');
+  if (!level) throw new HttpError('Wähl die Stufe.');
+  if (len(text) < 5) throw new HttpError('Schreib kurz, was passiert ist.');
+  const days = Math.max(0, Math.min(365, parseInt(b.days, 10) || 0));
+  const exp = days ? new Date(Date.now() + days * 864e5).toISOString() : null;
+  const pts = Math.max(0, Math.min(10, Number.isFinite(+b.points) && b.points !== '' && b.points !== null ? Math.round(+b.points) : TW_LEVELS[level]));
+  const r = await db.prepare('INSERT INTO team_records (admin_id, kind, text, by_id, created_at, level, points, category, expires_at) VALUES (?, \'verwarnung\', ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, text, me.id, now(), level, pts, cat, exp).run();
+  await act(db, me, 'team', 'teamwarn', r.meta.last_row_id, 'hat eine Teamwarn eingetragen').run();
+  return json({ ok: true }, 201);
+}
+async function liftTeamWarn({ request, env, params }) {
+  const me = await requireAdmin(request, env, true);
+  const db = env.DB, id = Number(params.id), b = await readBody(request);
+  const r = await db.prepare("SELECT r.*, a.name FROM team_records r JOIN admins a ON a.id = r.admin_id WHERE r.id = ? AND r.kind = 'verwarnung'").bind(id).first();
+  if (!r) throw new HttpError('Diese Verwarnung gibt es nicht mehr.', 404);
+  if (r.lifted_at) return json({ ok: true });
+  await db.batch([db.prepare('UPDATE team_records SET lifted_by = ?, lifted_at = ?, lift_reason = ? WHERE id = ?').bind(me.id, now(), str(b.reason, 500), id),
+    act(db, me, 'team', 'teamwarn', id, 'hat eine Teamwarn aufgehoben')]);
+  return json({ ok: true });
+}
+async function ackTeamWarn({ request, env, params }) {
+  const me = await requireAdmin(request, env);
+  const db = env.DB, id = Number(params.id), b = await readBody(request);
+  const r = await db.prepare("SELECT * FROM team_records WHERE id = ? AND kind = 'verwarnung'").bind(id).first();
+  if (!r) throw new HttpError('Diese Verwarnung gibt es nicht mehr.', 404);
+  if (r.admin_id !== me.id) throw new HttpError('Nur die verwarnte Person kann das bestätigen.', 403);
+  const st = str(b.statement, 1500);
+  // bewusst ohne Eintrag im Protokoll: Verwarnungen sollen nicht für das ganze Team sichtbar sein
+  await db.prepare('UPDATE team_records SET ack_at = COALESCE(ack_at, ?), statement = ? WHERE id = ?').bind(now(), st || r.statement || null, id).run();
+  return json({ ok: true });
+}
+
+
+// ---------------------------------------------------------------- Besucher- & Launcher-Statistik
+// Jede Person zählt nur einmal: Die Website gibt jedem Browser eine zufällige Besucher-Nummer (localStorage),
+// der Launcher jedem PC eine zufällige Installations-Nummer. Gespeichert wird davon nur ein Hash.
+// Keine IP-Adressen, keine Namen, keine Cookies.
+PANEL_SCHEMA.push(
+  `CREATE TABLE IF NOT EXISTS stats_visitors (id TEXT PRIMARY KEY, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, visits INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0, ref TEXT, country TEXT, device TEXT, first_page TEXT, downloaded TEXT)`,
+  `CREATE TABLE IF NOT EXISTS stats_seen (day TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (day, kind, id))`,
+  `CREATE TABLE IF NOT EXISTS stats_pages (day TEXT NOT NULL, path TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, people INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, path))`,
+  `CREATE TABLE IF NOT EXISTS launcher_installs (id TEXT PRIMARY KEY, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, version TEXT, opens INTEGER NOT NULL DEFAULT 0, plays INTEGER NOT NULL DEFAULT 0, last_play TEXT)`
+);
+const BOT_RE = /bot|crawl|spider|slurp|preview|facebookexternalhit|discordbot|headless|curl|wget|python|scrapy|monitor|lighthouse/i;
+const trackOk = () => new Response(null, { status: 204, headers: { 'Access-Control-Allow-Origin': '*' } });
+async function idHash(env, raw) { return (await sha256('rls-stats|' + (env.SETUP_KEY || '') + '|' + raw)).slice(0, 32); }
+
+async function postTrack({ request, env, url }) {
+  const ua = request.headers.get('User-Agent') || '';
+  if (BOT_RE.test(ua)) return trackOk();
+  const b = await readBody(request).catch(() => ({}));
+  const raw = String(b.v || '');
+  if (!/^[a-f0-9]{24,40}$/.test(raw)) return trackOk();
+  const db = env.DB; await ensureSchema(db);
+  const id = await idHash(env, raw), n = now(), day = n.slice(0, 10);
+  const one = (sql, ...a) => db.prepare(sql).bind(...a);
+  if (b.t === 'dl') {
+    await db.batch([one('UPDATE stats_visitors SET downloaded = COALESCE(downloaded, ?), last_seen = ? WHERE id = ?', n, n, id), one('INSERT OR IGNORE INTO stats_seen (day, kind, id) VALUES (?, ?, ?)', day, 'dl', id)]);
+    return trackOk();
+  }
+  if (b.t !== 'pv') return trackOk();
+  let path = String(b.p || '/').split('?')[0].split('#')[0].slice(0, 60);
+  if (path === '/' || path === '') path = '/index.html';
+  if (!/\.html$/.test(path)) path = path.replace(/\/$/, '') + '.html';
+  if (!/^\/[a-z0-9\-_.\/]*$/i.test(path) || /^\/admin/.test(path)) return trackOk();
+  let ref = '';
+  try { const r = new URL(String(b.r || '')); if (r.host !== url.host) ref = r.host.replace(/^www\./, '').slice(0, 60); } catch {}
+  const w = +b.w || 0, device = w && w < 768 ? 'Handy' : w && w < 1100 ? 'Tablet' : 'PC';
+  const country = String((request.cf && request.cf.country) || request.headers.get('CF-IPCountry') || '').slice(0, 2).toUpperCase();
+  // Neue Person? Neuer Tag für diese Person? Neue Seite für diese Person an diesem Tag?
+  const [ins, dayNew, pageNew] = await db.batch([
+    one('INSERT OR IGNORE INTO stats_visitors (id, first_seen, last_seen, visits, pages, ref, country, device, first_page) VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?)', id, n, n, ref || null, country || null, device, path),
+    one('INSERT OR IGNORE INTO stats_seen (day, kind, id) VALUES (?, ?, ?)', day, 'v', id),
+    one('INSERT OR IGNORE INTO stats_seen (day, kind, id) VALUES (?, ?, ?)', day, 'p:' + path, id)
+  ]);
+  const ch = (r) => (r && (r.meta ? r.meta.changes : r.changes)) || 0;
+  await db.batch([
+    one('UPDATE stats_visitors SET last_seen = ?, pages = pages + 1, visits = visits + ? WHERE id = ?', n, ch(dayNew) ? 1 : 0, id),
+    one('INSERT INTO stats_pages (day, path, views, people) VALUES (?, ?, 1, ?) ON CONFLICT(day, path) DO UPDATE SET views = views + 1, people = people + excluded.people', day, path, ch(pageNew) ? 1 : 0)
+  ]);
+  void ins;
+  if (Math.random() < 0.02) await db.prepare("DELETE FROM stats_seen WHERE day < ? AND kind LIKE 'p:%'").bind(isoAgo(3 * 864e5).slice(0, 10)).run();
+  return trackOk();
+}
+
+async function postTrackLauncher({ request, env }) {
+  const b = await readBody(request).catch(() => ({}));
+  const raw = String(b.id || '');
+  if (!/^[a-f0-9]{32}$/.test(raw)) return trackOk();
+  const db = env.DB; await ensureSchema(db);
+  const id = await idHash(env, 'launcher|' + raw), n = now(), day = n.slice(0, 10), v = str(b.version, 20) || null, play = b.e === 'play';
+  await db.batch([
+    db.prepare('INSERT INTO launcher_installs (id, first_seen, last_seen, version, opens, plays, last_play) VALUES (?, ?, ?, ?, 0, 0, NULL) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, version = COALESCE(excluded.version, version)').bind(id, n, n, v),
+    db.prepare(play ? 'UPDATE launcher_installs SET plays = plays + 1, last_play = ? WHERE id = ?' : 'UPDATE launcher_installs SET opens = opens + 1, last_seen = ? WHERE id = ?').bind(n, id),
+    db.prepare('INSERT OR IGNORE INTO stats_seen (day, kind, id) VALUES (?, ?, ?)').bind(day, play ? 'lp' : 'lo', id)
+  ]);
+  return trackOk();
+}
+
+async function getWebStats({ request, env, url }) {
+  await requireAdmin(request, env);
+  const db = env.DB, days = Math.max(7, Math.min(365, parseInt(url.searchParams.get('days'), 10) || 30));
+  const from = isoAgo((days - 1) * 864e5).slice(0, 10), fromIso = from + 'T00:00:00';
+  const one = (sql, ...a) => db.prepare(sql).bind(...a).first();
+  const perDay = (kind) => all(db.prepare('SELECT day, COUNT(*) AS n FROM stats_seen WHERE kind = ? AND day >= ? GROUP BY day').bind(kind, from));
+  const [people, newPeople, pv, dlAll, dlRange, v, lo, lp, li, top, refs, countries, devices, inst, inst7, inst30, versions, plays, todayV] = await Promise.all([
+    one('SELECT COUNT(*) AS n FROM stats_visitors'),
+    one('SELECT COUNT(*) AS n FROM stats_visitors WHERE first_seen >= ?', fromIso),
+    one('SELECT COALESCE(SUM(views), 0) AS n FROM stats_pages WHERE day >= ?', from),
+    one('SELECT COUNT(*) AS n FROM stats_visitors WHERE downloaded IS NOT NULL'),
+    one('SELECT COUNT(*) AS n FROM stats_visitors WHERE downloaded >= ?', fromIso),
+    perDay('v'), perDay('lo'), perDay('lp'),
+    all(db.prepare('SELECT substr(first_seen, 1, 10) AS day, COUNT(*) AS n FROM launcher_installs WHERE first_seen >= ? GROUP BY day').bind(fromIso)),
+    all(db.prepare('SELECT path, SUM(views) AS views, SUM(people) AS people FROM stats_pages WHERE day >= ? GROUP BY path ORDER BY people DESC, views DESC LIMIT 10').bind(from)),
+    all(db.prepare("SELECT COALESCE(ref, '') AS k, COUNT(*) AS n FROM stats_visitors WHERE first_seen >= ? GROUP BY k ORDER BY n DESC LIMIT 8").bind(fromIso)),
+    all(db.prepare("SELECT COALESCE(country, '') AS k, COUNT(*) AS n FROM stats_visitors WHERE last_seen >= ? GROUP BY k ORDER BY n DESC LIMIT 8").bind(fromIso)),
+    all(db.prepare("SELECT COALESCE(device, 'PC') AS k, COUNT(*) AS n FROM stats_visitors WHERE last_seen >= ? GROUP BY k ORDER BY n DESC").bind(fromIso)),
+    one('SELECT COUNT(*) AS n FROM launcher_installs'),
+    one('SELECT COUNT(*) AS n FROM launcher_installs WHERE last_seen >= ?', isoAgo(7 * 864e5)),
+    one('SELECT COUNT(*) AS n FROM launcher_installs WHERE last_seen >= ?', isoAgo(30 * 864e5)),
+    all(db.prepare("SELECT COALESCE(version, '?') AS k, COUNT(*) AS n FROM launcher_installs WHERE last_seen >= ? GROUP BY k ORDER BY n DESC LIMIT 8").bind(isoAgo(30 * 864e5))),
+    one('SELECT COUNT(*) AS n FROM launcher_installs WHERE plays > 0'),
+    one("SELECT COUNT(*) AS n FROM stats_seen WHERE kind = 'v' AND day = ?", now().slice(0, 10))
+  ]);
+  const series = [];
+  const map = (rows) => Object.fromEntries(rows.map((r) => [r.day, r.n]));
+  const mv = map(v), mlo = map(lo), mlp = map(lp), mli = map(li);
+  for (let i = days - 1; i >= 0; i--) { const d = isoAgo(i * 864e5).slice(0, 10); series.push({ day: d, visitors: mv[d] || 0, launcher: mlo[d] || 0, plays: mlp[d] || 0, installs: mli[d] || 0 }); }
+  return json({
+    days, series,
+    web: { people: people.n, newPeople: newPeople.n, today: todayV.n, views: pv.n, downloads: dlAll.n, downloadsRange: dlRange.n, top, refs, countries, devices },
+    launcher: { installs: inst.n, active7: inst7.n, active30: inst30.n, played: plays.n, versions }
+  });
+}
+
 const ROUTES = [
   ['GET', 'config', getConfig],
   ['POST', 'apply', postApply],
@@ -1655,9 +2276,32 @@ const ROUTES = [
   ['GET', 'admin/team', getTeam],
   ['POST', 'admin/team', createTeam],
   ['POST', 'admin/team/:id', updateTeam],
+  ['DELETE', 'admin/team/:id', deleteTeam],
   ['POST', 'admin/password', changePassword],
   ['PUT', 'admin/settings', saveSettings],
   ['GET', 'news', getPublicNews],
+  ['POST', 'server/sync', serverSync],
+  ['POST', 'server/heartbeat', serverHeartbeat],
+  ['GET', 'server/bancheck', serverBanCheck],
+  ['POST', 'server/sanction', serverSanction],
+  ['POST', 'server/coords', serverCoords],
+  ['POST', 'server/log', serverLog],
+  ['GET', 'server/commands', serverCommands],
+  ['POST', 'server/maintenance', serverMaintenance],
+  ['POST', 'server/logs', serverLogs],
+  ['POST', 'server/report', serverReport],
+  ['POST', 'server/report/:id', serverReportUpdate],
+  ['GET', 'server/reports', serverReports],
+  ['GET', 'server/player', serverPlayerFile],
+  ['GET', 'server/bans', serverBans],
+  ['POST', 'server/unban', serverUnban],
+  ['POST', 'admin/server/report/:id', setReportPanel],
+  ['GET', 'admin/server', getServerAdmin],
+  ['POST', 'admin/server/key', createServerKey],
+  ['POST', 'admin/server/command', sendServerCommand],
+  ['POST', 'admin/server/import', importResources],
+  ['POST', 'admin/dev/coords', addCoordPanel],
+  ['DELETE', 'admin/dev/coords/:id', deleteCoord],
   ['GET', 'socials', getPublicSocials],
   ['GET', 'admin/socials', getSocialsAdmin],
   ['PUT', 'admin/socials', saveSocials],
@@ -1674,6 +2318,13 @@ const ROUTES = [
   ['PUT', 'admin/teamlist/:id', saveTeamProfile],
   ['POST', 'admin/teamlist/:id/records', addTeamRecord],
   ['DELETE', 'admin/teamrecords/:id', deleteTeamRecord],
+  ['GET', 'admin/teamwarns', listTeamWarns],
+  ['POST', 'track', postTrack],
+  ['POST', 'track/launcher', postTrackLauncher],
+  ['GET', 'admin/webstats', getWebStats],
+  ['POST', 'admin/teamwarns', createTeamWarn],
+  ['POST', 'admin/teamwarns/:id/lift', liftTeamWarn],
+  ['POST', 'admin/teamwarns/:id/ack', ackTeamWarn],
   ['GET', 'admin/events', listEvents],
   ['POST', 'admin/events', createEvent],
   ['PUT', 'admin/events/:id', updateEvent],
@@ -1693,6 +2344,7 @@ const ROUTES = [
   ['DELETE', 'admin/snippets/:id', deleteSnippet],
   ['GET', 'admin/stats', getStats],
   ['GET', 'launcher', getPublicLauncher],
+  ['GET', 'launcher/ban', launcherBanCheck],
   ['GET', 'admin/launcher', getLauncherAdmin],
   ['PUT', 'admin/launcher', saveLauncher],
   ['GET', 'admin/pulse', getPulse],
@@ -1733,7 +2385,12 @@ const ROUTES = [
   ['GET', 'admin/dev/docs', listDocs],
   ['POST', 'admin/dev/docs', createDoc],
   ['PUT', 'admin/dev/docs/:id', updateDoc],
-  ['DELETE', 'admin/dev/docs/:id', deleteDoc]
+  ['DELETE', 'admin/dev/docs/:id', deleteDoc],
+  ['GET', 'admin/plan', listPlan],
+  ['POST', 'admin/plan', createPlan],
+  ['GET', 'admin/plan/:id', getPlanItem],
+  ['PUT', 'admin/plan/:id', updatePlan],
+  ['DELETE', 'admin/plan/:id', deletePlan]
 ];
 
 function match(pattern, path) {
