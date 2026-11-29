@@ -553,7 +553,8 @@ async function showTeam(newPass) {
       ${owner ? `<td>${t.id === me.id ? '' : `<div style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="btn btn-ghost sm" data-act="toggle" data-id="${t.id}">${t.active ? 'Sperren' : 'Entsperren'}</button>
         <button class="btn btn-ghost sm" data-act="reset" data-id="${t.id}">Neues Passwort</button>
-        <button class="btn btn-ghost sm" data-act="role" data-role="${t.role === 'owner' ? 'admin' : 'owner'}" data-id="${t.id}">${t.role === 'owner' ? 'Zu Admin' : 'Zu Owner'}</button></div>`}</td>` : ''}</tr>`).join('')}
+        <button class="btn btn-ghost sm" data-act="role" data-role="${t.role === 'owner' ? 'admin' : 'owner'}" data-id="${t.id}">${t.role === 'owner' ? 'Zu Admin' : 'Zu Owner'}</button>
+        <button class="btn btn-bad sm" data-tdel="${t.id}" data-name="${esc(t.name)}">Löschen</button></div>`}</td>` : ''}</tr>`).join('')}
     </tbody></table></div>
     ${owner ? `<section class="card pad" style="max-width:560px"><h2 style="font-size:24px;margin-bottom:6px">Neues Team-Konto</h2>
       <p class="muted" style="margin-top:0">Ein sicheres Passwort wird automatisch erstellt. <b>Admins</b> nutzen alle Bereiche, <b>Owner</b> verwalten zusätzlich das Team, die Einstellungen und dürfen endgültig löschen.</p>
@@ -565,6 +566,12 @@ async function showTeam(newPass) {
   if (!owner) return;
   app.querySelectorAll('[data-act]').forEach((b) => (b.onclick = async () => {
     try { const r = await api('admin/team/' + b.dataset.id, { method: 'POST', body: { action: b.dataset.act, role: b.dataset.role } }); showTeam(r.password ? r : null); }
+    catch (err) { $('tMsg').innerHTML = alertBox('bad', err.message); }
+  }));
+  app.querySelectorAll('[data-tdel]').forEach((b) => (b.onclick = async () => {
+    if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'Wirklich löschen?'; setTimeout(() => { if (b.isConnected) { b.dataset.armed = ''; b.textContent = 'Löschen'; } }, 4000); return; }
+    if (!confirm(`Team-Konto „${b.dataset.name}“ endgültig löschen?\n\nDas Konto, sein Profil und seine Teamakte werden entfernt. Das lässt sich nicht rückgängig machen.`)) { b.dataset.armed = ''; b.textContent = 'Löschen'; return; }
+    try { await api('admin/team/' + b.dataset.tdel, { method: 'DELETE' }); toast(`${b.dataset.name} wurde gelöscht.`); showTeam(); }
     catch (err) { $('tMsg').innerHTML = alertBox('bad', err.message); }
   }));
   $('teamForm').onsubmit = async (e) => {
